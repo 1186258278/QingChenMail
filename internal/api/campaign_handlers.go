@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"goemail/internal/database"
+	"goemail/internal/mailer"
 
 	"github.com/gin-gonic/gin"
 )
@@ -579,6 +580,7 @@ func ResumeCampaignHandler(c *gin.Context) {
 	}
 
 	database.DB.Model(&campaign).Update("status", "processing")
+	mailer.NotifyQueueWorker()
 	c.JSON(http.StatusOK, gin.H{"message": "Campaign resumed"})
 }
 
@@ -591,12 +593,30 @@ func GetCampaignProgressHandler(c *gin.Context) {
 		return
 	}
 
-	// 获取队列中的实时统计
+	// 单次 GROUP BY 聚合查询替代 4 次重复 COUNT(*) 扫描
 	var pendingCount, processingCount, completedCount, failedCount int64
-	database.DB.Model(&database.EmailQueue{}).Where("campaign_id = ? AND status = 'pending'", id).Count(&pendingCount)
-	database.DB.Model(&database.EmailQueue{}).Where("campaign_id = ? AND status = 'processing'", id).Count(&processingCount)
-	database.DB.Model(&database.EmailQueue{}).Where("campaign_id = ? AND status = 'completed'", id).Count(&completedCount)
-	database.DB.Model(&database.EmailQueue{}).Where("campaign_id = ? AND status IN ('failed', 'dead')", id).Count(&failedCount)
+	type queueStatusRow struct {
+		Status string
+		Count  int64
+	}
+	var queueRows []queueStatusRow
+	database.DB.Model(&database.EmailQueue{}).
+		Select("status, COUNT(*) as count").
+		Where("campaign_id = ?", id).
+		Group("status").
+		Scan(&queueRows)
+	for _, row := range queueRows {
+		switch row.Status {
+		case "pending":
+			pendingCount = row.Count
+		case "processing":
+			processingCount = row.Count
+		case "completed":
+			completedCount = row.Count
+		case "failed", "dead":
+			failedCount += row.Count
+		}
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"id":               campaign.ID,
@@ -658,11 +678,12 @@ func TestCampaignHandler(c *gin.Context) {
 		Status:    "pending",
 	}
 
-	// 使用 SendEmail 直接发送
+	// 写入队列并立即唤醒发送 Worker
 	if err := database.DB.Create(&task).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to queue test email"})
 		return
 	}
+	mailer.NotifyQueueWorker()
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":    "Test email queued",

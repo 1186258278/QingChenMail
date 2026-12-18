@@ -114,6 +114,11 @@ func RunCleanup() CleanupResult {
 		log.Printf("[Cleanup] 清理附件: %d 个, 释放 %.2f MB", result.Attachments, float64(result.FreedBytes)/1024/1024)
 	}
 
+	// 批量删除后刷新 SQLite 统计信息，避免查询计划因行数骤变而退化
+	if result.EmailLogs+result.InboxItems+result.QueueItems+result.ForwardLogs+result.Attachments > 0 {
+		database.OptimizeDB()
+	}
+
 	result.Duration = time.Since(startTime).Milliseconds()
 	log.Printf("[Cleanup] 数据清理完成，耗时 %d ms", result.Duration)
 
@@ -165,21 +170,24 @@ func cleanInbox(days int) int64 {
 			break
 		}
 
-		// 清理关联的附件文件（磁盘 + 数据库记录）
-		for _, inboxID := range ids {
-			relatedTo := fmt.Sprintf("inbox:%d", inboxID)
-			var attachments []database.AttachmentFile
-			database.DB.Where("related_to = ?", relatedTo).Find(&attachments)
-			for _, att := range attachments {
-				if att.FilePath != "" {
-					fullPath := att.FilePath
-					if !filepath.IsAbs(fullPath) {
-						fullPath = filepath.Join(".", fullPath)
-					}
-					os.Remove(fullPath)
+		// 批量清理关联的附件文件（2 次批量查询替代 N+1 循环查询）
+		relatedKeys := make([]string, len(ids))
+		for i, inboxID := range ids {
+			relatedKeys[i] = fmt.Sprintf("inbox:%d", inboxID)
+		}
+		var attachments []database.AttachmentFile
+		database.DB.Unscoped().Where("related_to IN ?", relatedKeys).Find(&attachments)
+		for _, att := range attachments {
+			if att.FilePath != "" {
+				fullPath := att.FilePath
+				if !filepath.IsAbs(fullPath) {
+					fullPath = filepath.Join(".", fullPath)
 				}
+				os.Remove(fullPath)
 			}
-			database.DB.Unscoped().Where("related_to = ?", relatedTo).Delete(&database.AttachmentFile{})
+		}
+		if len(attachments) > 0 {
+			database.DB.Unscoped().Where("related_to IN ?", relatedKeys).Delete(&database.AttachmentFile{})
 		}
 
 		result := database.DB.Unscoped().

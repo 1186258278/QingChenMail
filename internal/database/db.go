@@ -65,19 +65,39 @@ func InitDB() {
 		log.Fatalf("[DB] Failed to connect: %v", err)
 	}
 
-	// 优化 SQLite 并发性能
-	sqlDB, err := DB.DB()
-	if err == nil {
-		sqlDB.Exec("PRAGMA journal_mode=WAL")
-		sqlDB.Exec("PRAGMA busy_timeout=5000")
-		sqlDB.Exec("PRAGMA synchronous=NORMAL")
-		sqlDB.SetMaxOpenConns(1) // SQLite 单写者模型
-	}
+	// 优化 SQLite 并发性能与内存缓存
+	ConfigureSQLite(DB)
 
 	log.Println("[DB] Connection established. Starting calibration...")
 
 	// 2. 注册所有模型 (用于 AutoMigrate)
-	models := []interface{}{
+	models := AllModels()
+
+	// 3. 执行基础结构校准 (AutoMigrate)
+	// 这会创建不存在的表，添加缺失的列
+	if err := DB.AutoMigrate(models...); err != nil {
+		log.Fatalf("[DB] Schema calibration failed: %v", err)
+	}
+	log.Println("[DB] Schema structure calibrated.")
+
+	// 4. 版本化迁移与数据清洗
+	runMigrations()
+
+	// 5. 确保关键部分索引与复合索引存在并校准统计信息
+	if err := EnsurePerformanceIndexes(DB); err != nil {
+		log.Printf("[DB] Warning: failed to ensure performance indexes: %v", err)
+	}
+	OptimizeDB()
+
+	// 6. 数据种子 (Seeding)
+	runSeeding()
+
+	log.Println("[DB] Database ready.")
+}
+
+// AllModels 返回所有需要 AutoMigrate 注册的数据模型
+func AllModels() []interface{} {
+	return []interface{}{
 		&SchemaVersion{}, // 核心版本控制表
 		&User{},
 		&SMTPConfig{},
@@ -96,21 +116,61 @@ func InitDB() {
 		&Campaign{},
 		&Inbox{},
 	}
+}
 
-	// 3. 执行基础结构校准 (AutoMigrate)
-	// 这会创建不存在的表，添加缺失的列
-	if err := DB.AutoMigrate(models...); err != nil {
-		log.Fatalf("[DB] Schema calibration failed: %v", err)
+// ConfigureSQLite 为 SQLite 连接应用性能与并发参数
+func ConfigureSQLite(db *gorm.DB) {
+	if db == nil {
+		return
 	}
-	log.Println("[DB] Schema structure calibrated.")
+	sqlDB, err := db.DB()
+	if err != nil {
+		return
+	}
+	sqlDB.Exec("PRAGMA journal_mode=WAL")
+	sqlDB.Exec("PRAGMA busy_timeout=5000")
+	sqlDB.Exec("PRAGMA synchronous=NORMAL")
+	sqlDB.Exec("PRAGMA cache_size=-16000") // 16MB 页缓存，降低热点表磁盘 IO
+	sqlDB.Exec("PRAGMA temp_store=MEMORY") // 临时排序与聚合表放内存
+	sqlDB.SetMaxOpenConns(1)               // SQLite 单写者模型
+}
 
-	// 4. 版本化迁移与数据清洗
-	runMigrations()
+// EnsurePerformanceIndexes 创建关键部分索引(Partial Index)与复合索引。
+// 部分索引仅包含活跃行，即使历史表累积百万级 completed/dead 记录，队列轮询仍保持 O(1) 毫秒级。
+func EnsurePerformanceIndexes(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	stmts := []string{
+		// 队列核心部分索引：以 status 为前导键并配合 WHERE 部分索引，既保证索引体积只含活跃行（空闲为 0），
+		// 又让 SQLite 即使在无 sqlite_stat1 统计信息时也严格优于单列 idx_email_queues_status，且天然免排序
+		`CREATE INDEX IF NOT EXISTS idx_email_queues_pending_active ON email_queues(status, id) WHERE deleted_at IS NULL AND status = 'pending'`,
+		`CREATE INDEX IF NOT EXISTS idx_email_queues_failed_retryable ON email_queues(status, next_retry, id) WHERE deleted_at IS NULL AND status = 'failed'`,
+		`CREATE INDEX IF NOT EXISTS idx_email_queues_campaign_active ON email_queues(campaign_id, status) WHERE deleted_at IS NULL AND status IN ('pending', 'processing', 'failed')`,
+		`CREATE INDEX IF NOT EXISTS idx_email_queues_processing_active ON email_queues(status, id) WHERE deleted_at IS NULL AND status = 'processing'`,
+		// 营销任务部分索引：无暂停/定时任务时索引体积接近 0，且覆盖 id/scheduled_at 免回表
+		`CREATE INDEX IF NOT EXISTS idx_campaigns_paused_active ON campaigns(status, id) WHERE deleted_at IS NULL AND status = 'paused'`,
+		`CREATE INDEX IF NOT EXISTS idx_campaigns_scheduled_active ON campaigns(status, scheduled_at, id) WHERE deleted_at IS NULL AND status = 'scheduled'`,
+		// 发送日志统计与分页覆盖索引 (GetStats / LogsHandler)
+		`CREATE INDEX IF NOT EXISTS idx_email_logs_deleted_created ON email_logs(deleted_at, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_email_logs_deleted_status ON email_logs(deleted_at, status)`,
+	}
+	for _, stmt := range stmts {
+		if err := db.Exec(stmt).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	// 5. 数据种子 (Seeding)
-	runSeeding()
-
-	log.Println("[DB] Database ready.")
+// OptimizeDB 触发 SQLite 增量统计信息维护 (PRAGMA optimize)，避免长期运行后查询计划退化
+func OptimizeDB() {
+	if DB == nil {
+		return
+	}
+	if err := DB.Exec("PRAGMA optimize").Error; err != nil {
+		log.Printf("[DB] PRAGMA optimize warning: %v", err)
+	}
 }
 
 // runMigrations 执行版本化迁移
@@ -142,12 +202,19 @@ func runMigrations() {
 				return nil
 			},
 		},
-		// 未来示例：如果需要将 email_logs 的 recipient 字段长度扩大，或者做数据转换
-		// {
-		// 	Version: 3,
-		// 	Description: "Migrate Status Code",
-		// 	Action: func(db *gorm.DB) error { ... },
-		// },
+		{
+			Version:     3,
+			Description: "Add Partial & Composite Indexes for O(1) Queue Polling and Refresh SQLite Stats",
+			Action: func(db *gorm.DB) error {
+				if err := EnsurePerformanceIndexes(db); err != nil {
+					return err
+				}
+				if err := db.Exec("ANALYZE").Error; err != nil {
+					log.Printf("[DB] ANALYZE warning: %v", err)
+				}
+				return nil
+			},
+		},
 	}
 
 	var currentVer SchemaVersion
@@ -225,9 +292,26 @@ func GetStats() (Stats, error) {
 	var stats Stats
 	var err error
 
-	// 总发送量
-	if err = DB.Model(&EmailLog{}).Count(&stats.TotalSent).Error; err != nil {
+	// 单次覆盖索引聚合统计总发送量、成功数与失败数 (替代 3 次全表扫描)
+	type statusCountRow struct {
+		Status string
+		Count  int64
+	}
+	var statusRows []statusCountRow
+	if err = DB.Model(&EmailLog{}).
+		Select("status, COUNT(*) as count").
+		Group("status").
+		Scan(&statusRows).Error; err != nil {
 		return stats, err
+	}
+	for _, row := range statusRows {
+		stats.TotalSent += row.Count
+		switch row.Status {
+		case "success":
+			stats.SuccessCount = row.Count
+		case "failed":
+			stats.FailureCount = row.Count
+		}
 	}
 
 	// 今日发送量 (本地时区零点，而非 UTC 零点)
@@ -237,19 +321,9 @@ func GetStats() (Stats, error) {
 		return stats, err
 	}
 
-	// 成功数量
-	if err = DB.Model(&EmailLog{}).Where("status = ?", "success").Count(&stats.SuccessCount).Error; err != nil {
-		return stats, err
-	}
-
-	// 失败数量
-	if err = DB.Model(&EmailLog{}).Where("status = ?", "failed").Count(&stats.FailureCount).Error; err != nil {
-		return stats, err
-	}
-
-	// 最后发送时间
+	// 最后发送时间 (仅查索引列 created_at + Take 避免回表加载正文 Body 及额外排序)
 	var lastLog EmailLog
-	if err = DB.Order("created_at desc").First(&lastLog).Error; err == nil {
+	if err = DB.Select("created_at").Order("created_at desc").Take(&lastLog).Error; err == nil {
 		stats.LastSentTime = &lastLog.CreatedAt
 	}
 

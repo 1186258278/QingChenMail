@@ -9,14 +9,14 @@ import (
 // EmailLog 记录每一封发送的邮件
 type EmailLog struct {
 	ID        uint           `gorm:"primaryKey" json:"id"`
-	CreatedAt time.Time      `json:"created_at"`
+	CreatedAt time.Time      `gorm:"index" json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
 
 	Recipient string `json:"recipient"`
 	Subject   string `json:"subject"`
 	Body      string `json:"body"`
-	Status    string `json:"status"` // "success" or "failed"
+	Status    string `gorm:"index" json:"status"` // "success" or "failed"
 	ErrorMsg  string `json:"error_msg"`
 	ClientIP  string `json:"client_ip"`
 	Channel    string `json:"channel"` // "direct" or "smtp_config_id"
@@ -33,7 +33,7 @@ type EmailLog struct {
 // EmailQueue 邮件发送队列
 type EmailQueue struct {
 	ID          uint           `gorm:"primaryKey" json:"id"`
-	CreatedAt   time.Time      `json:"created_at"`
+	CreatedAt   time.Time      `gorm:"index" json:"created_at"`
 	UpdatedAt   time.Time      `json:"updated_at"`
 	DeletedAt   gorm.DeletedAt `gorm:"index" json:"-"`
 
@@ -95,8 +95,8 @@ type Campaign struct {
 	TargetGroupID uint   `json:"target_group_id"` // 关联的分组ID
 	TargetList    string `json:"target_list"`     // 如果是manual，这里存JSON数组字符串
 
-	Status      string     `json:"status"`       // draft, scheduled, processing, completed, paused, failed
-	ScheduledAt *time.Time `json:"scheduled_at"` // 计划发送时间
+	Status      string     `json:"status" gorm:"index"` // draft, scheduled, processing, completed, paused, failed
+	ScheduledAt *time.Time `json:"scheduled_at"`        // 计划发送时间
 
 	// 统计快照 (任务完成后更新，或定期更新)
 	TotalCount   int `json:"total_count"`
@@ -246,16 +246,16 @@ type TrendPoint struct {
 // AttachmentFile 附件文件记录 (用于文件管理和留痕)
 type AttachmentFile struct {
 	ID        uint           `gorm:"primaryKey" json:"id"`
-	CreatedAt time.Time      `json:"created_at"`
+	CreatedAt time.Time      `gorm:"index" json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
 
-	Filename    string `json:"filename"`     // 原始文件名
-	FilePath    string `json:"file_path"`    // 本地存储路径 (相对路径)
-	FileSize    int64  `json:"file_size"`    // 字节数
-	ContentType string `json:"content_type"` // MIME 类型
-	Source      string `json:"source"`       // "api_base64", "api_url"
-	RelatedTo   string `json:"related_to"`   // 关联的收件人或 QueueID (备注)
+	Filename    string `json:"filename"`              // 原始文件名
+	FilePath    string `json:"file_path"`             // 本地存储路径 (相对路径)
+	FileSize    int64  `json:"file_size"`             // 字节数
+	ContentType string `json:"content_type"`          // MIME 类型
+	Source      string `json:"source"`                // "api_base64", "api_url"
+	RelatedTo   string `json:"related_to" gorm:"index"` // 关联的收件人或 QueueID (备注)
 }
 
 // ForwardRule 邮件转发规则
@@ -276,15 +276,15 @@ type ForwardRule struct {
 // ForwardLog 转发日志
 type ForwardLog struct {
 	ID        uint           `gorm:"primaryKey" json:"id"`
-	CreatedAt time.Time      `json:"created_at"`
+	CreatedAt time.Time      `gorm:"index" json:"created_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
 
-	RuleID      uint   `json:"rule_id" gorm:"index"`   // 关联的规则ID
-	FromAddr    string `json:"from_addr"`              // 原始发件人
-	ToAddr      string `json:"to_addr"`                // 原始收件人 (域名邮箱)
-	ForwardTo   string `json:"forward_to"`             // 转发到
-	Subject     string `json:"subject"`                // 邮件主题
-	Status      string `json:"status"`                 // "success" / "failed"
+	RuleID      uint   `json:"rule_id" gorm:"index"` // 关联的规则ID
+	FromAddr    string `json:"from_addr"`            // 原始发件人
+	ToAddr      string `json:"to_addr"`              // 原始收件人 (域名邮箱)
+	ForwardTo   string `json:"forward_to"`           // 转发到
+	Subject     string `json:"subject"`              // 邮件主题
+	Status      string `json:"status" gorm:"index"`  // "success" / "failed"
 	ErrorMsg    string `json:"error_msg"`              // 错误信息
 	RemoteIP    string `json:"remote_ip"`              // 来源IP
 }
@@ -292,16 +292,16 @@ type ForwardLog struct {
 // Inbox 收件箱
 type Inbox struct {
 	ID        uint           `gorm:"primaryKey" json:"id"`
-	CreatedAt time.Time      `json:"created_at"`
+	CreatedAt time.Time      `gorm:"index" json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
 
 	FromAddr string `json:"from_addr"`
 	ToAddr   string `json:"to_addr"`
 	Subject  string `json:"subject"`
-	Body     string `json:"body"`      // 存储原始邮件体，或者解析后的正文
-	RawData  string `json:"raw_data"`  // 完整原始数据 (可选，用于排查问题)
-	IsRead   bool   `json:"is_read"`   // 已读状态
+	Body     string `json:"body"`                 // 存储原始邮件体，或者解析后的正文
+	RawData  string `json:"raw_data"`             // 完整原始数据 (可选，用于排查问题)
+	IsRead   bool   `json:"is_read" gorm:"index"` // 已读状态
 	Tags     string `json:"tags"`      // JSON 标签 (例如 ["reply", "support"])
 	RemoteIP string `json:"remote_ip"` // 来源 IP
 }

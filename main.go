@@ -371,8 +371,10 @@ func main() {
 	<-quit
 	log.Println("Shutting down server...")
 
-	// 停止定时任务
+	// 停止定时任务与队列 Worker
 	cleanup.StopScheduler()
+	mailer.StopQueueWorker()
+	database.OptimizeDB()
 
 	// 给请求 10 秒钟完成
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

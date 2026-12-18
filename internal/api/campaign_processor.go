@@ -13,9 +13,13 @@ import (
 
 	"goemail/internal/config"
 	"goemail/internal/database"
+	"goemail/internal/mailer"
 
 	"github.com/google/uuid"
 )
+
+// clickTrackLinkRegex 预编译链接追踪正则，避免群发循环内重复编译
+var clickTrackLinkRegex = regexp.MustCompile(`(?i)<a\s+[^>]*href=["']([^"']+)["'][^>]*>`)
 
 // 营销任务处理配置常量
 const (
@@ -84,10 +88,29 @@ func ProcessCampaign(campaign *database.Campaign) error {
 			}
 		}()
 
+		baseURL := strings.TrimSuffix(config.AppConfig.BaseURL, "/") // 假设 config 中有 BaseURL
+		if baseURL == "" {
+			baseURL = fmt.Sprintf("http://%s:%s", config.AppConfig.Host, config.AppConfig.Port) // Fallback
+		}
+
+		batch := make([]database.EmailQueue, 0, CampaignBatchSize)
+		flushBatch := func() {
+			if len(batch) == 0 {
+				return
+			}
+			if err := database.DB.Create(&batch).Error; err != nil {
+				log.Printf("[Campaign] Campaign %d batch insert failed: %v", campaign.ID, err)
+			} else {
+				mailer.NotifyQueueWorker()
+			}
+			batch = batch[:0]
+		}
+
 		for _, contact := range contacts {
 			// 检查 context 是否已取消或超时
 			select {
 			case <-ctx.Done():
+				flushBatch()
 				log.Printf("[Campaign] Campaign %d processing cancelled or timed out", campaign.ID)
 				database.DB.Model(campaign).Update("status", "failed")
 				return
@@ -107,13 +130,8 @@ func ProcessCampaign(campaign *database.Campaign) error {
 			body = strings.ReplaceAll(body, "{email}", safeEmail)
 
 			// 注入追踪像素 (Tracking Pixel)
-			baseURL := strings.TrimSuffix(config.AppConfig.BaseURL, "/") // 假设 config 中有 BaseURL
-			if baseURL == "" {
-				baseURL = fmt.Sprintf("http://%s:%s", config.AppConfig.Host, config.AppConfig.Port) // Fallback
-			}
-
 			pixel := fmt.Sprintf(`<img src="%s/api/v1/track/open/%s" width="1" height="1" style="display:none;" />`, baseURL, trackingID)
-			
+
 			// 注入退订链接 (Unsubscribe Link)
 			unsubscribeLink := fmt.Sprintf("%s/api/v1/track/unsubscribe/%s", baseURL, trackingID)
 			unsubscribeHTML := fmt.Sprintf(`<br/><br/><hr/><p style="font-size:12px;color:#888;">If you do not wish to receive these emails, <a href="%s">unsubscribe here</a>.</p>`, unsubscribeLink)
@@ -127,11 +145,9 @@ func ProcessCampaign(campaign *database.Campaign) error {
 			}
 
 			// 点击追踪替换 (Click Tracking)
-			// 查找所有 <a href="...">
-			re := regexp.MustCompile(`(?i)<a\s+[^>]*href=["']([^"']+)["'][^>]*>`)
-			body = re.ReplaceAllStringFunc(body, func(match string) string {
+			body = clickTrackLinkRegex.ReplaceAllStringFunc(body, func(match string) string {
 				// 提取 URL
-				matches := re.FindStringSubmatch(match)
+				matches := clickTrackLinkRegex.FindStringSubmatch(match)
 				if len(matches) < 2 {
 					return match
 				}
@@ -153,7 +169,7 @@ func ProcessCampaign(campaign *database.Campaign) error {
 				return strings.Replace(match, originalURL, trackingURL, 1)
 			})
 
-			task := database.EmailQueue{
+			batch = append(batch, database.EmailQueue{
 				From:       smtpConfig.Username, // default from username
 				To:         contact.Email,
 				Subject:    campaign.Subject,
@@ -162,9 +178,12 @@ func ProcessCampaign(campaign *database.Campaign) error {
 				Status:     "pending",
 				CampaignID: campaign.ID,
 				TrackingID: trackingID,
+			})
+			if len(batch) >= CampaignBatchSize {
+				flushBatch()
 			}
-			database.DB.Create(&task)
 		}
+		flushBatch()
 	}()
 
 	return nil
@@ -184,8 +203,8 @@ func checkScheduledCampaigns() {
 	var campaigns []database.Campaign
 	now := time.Now()
 	
-	// 查找状态为 scheduled 且计划时间 <= 当前时间的任务
-	if err := database.DB.Where("status = ? AND scheduled_at <= ?", "scheduled", now).Find(&campaigns).Error; err != nil {
+	// 查找状态为 scheduled 且计划时间 <= 当前时间的任务 (字面量命中部分索引 idx_campaigns_scheduled_active)
+	if err := database.DB.Where("status = 'scheduled' AND scheduled_at <= ?", now).Find(&campaigns).Error; err != nil {
 		log.Printf("[Scheduler] Error checking campaigns: %v", err)
 		return
 	}
