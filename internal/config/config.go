@@ -11,7 +11,7 @@ import (
 	"sync"
 )
 
-const Version = "v1.3.9"
+const Version = "v1.3.10"
 
 type Config struct {
 	Domain         string `json:"domain"`
